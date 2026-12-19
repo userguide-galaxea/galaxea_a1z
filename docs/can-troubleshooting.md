@@ -52,37 +52,30 @@ uname -r
 - **方案 A**：升级 Linux 内核到 **6.8.0-124** 或更新版本（如果您有其他工作依赖当前内核，建议按照方案 B 操作）
 - **方案 B**：按官方文档给内核 / 驱动打补丁 —— 详见 [Galaxea 内核补丁指引](https://galaxea-ai.feishu.cn/docx/XF2ed4pmhoervNxODlfc11Gvnbb?from=from_copylink)
 
-### 4. Linux：手动确认是否为内核兼容问题（可选）
+### 4. Linux 单关节诊断
 
-如果不确定问题是否出在内核，或按上一步升级 / 打补丁后仍无法通信，可以手动向 J6 电机发送 CAN 指令来复现。
+原 J6 示例在本 SDK 的 ±30 rad/s 量程下，速度字段 0x844 / 0x7BB 对应 **±1.004 rad/s**。Kp 为 0，Kd 约 0.5，前馈约 +0.0024 Nm。它不保持位置，也不限定行程。手动切换方向无法保证持续时间、停止或失能。不要复制到其他关节。
 
-打开两个终端：**终端 A** 用 `candump can0` 监听总线收发；**终端 B** 依次向 J6 电机发送使能 / 运动 / 失能指令，观察终端 A 是否有反馈帧、J6 是否实际转动。
-
-终端 A：
+在仓库根目录运行，需 Python、python-can 和 numpy。实机使用已配置的 1 Mbps SocketCAN 接口。关节编号从 1 开始，与旧 motor_diag.py 的索引不同。
 
 ```bash
-candump can0
+python tools/joint_diag.py --motor-a legacy           # 离线演练，不打开 CAN
+python tools/joint_diag.py --listen --channel can0    # 仅监听 2 秒
 ```
 
-终端 B：
+先比较 J1–J7 的候选反馈和错误码。监听时其他控制器的报文可能与反馈同形。静默电机可能只按请求应答。所有关节都无响应时先检查总线、供电和适配器。仅一个关节反复异常时，在隔离能源后检查该段接插件、线束、ID 和固件。不要仅凭上电帧或点动未转判定内核或电机损坏。
+
+**主动操作仅供受训人员在受控工装上执行。** 先卸载、机械支撑所有臂段，确保失能也不会掉臂，清空夹爪和运动区，验证独立急停、断电手段及电机通信超时保护。停止 SDK、遥操作及其他发送端。确认电机此前已失能、无残留目标，核实 ID、模式、量程、零位和两侧行程余量。脚本无法自动验证这些条件。任何一项未知都停在监听阶段。
 
 ```bash
-# 1. 使能 J6
-cansend can0 006#FFFFFFFFFFFFFFFC
-
-# 2. 正向低速 0.5 rad/s
-cansend can0 006#8000844000199800
-
-# 3. 反向低速 -0.5 rad/s
-cansend can0 006#80007BB000199800
-
-# 4. 失能 J6
-cansend can0 006#FFFFFFFFFFFFFFFD
+python tools/joint_diag.py --active --channel can0
 ```
 
-预期表现：使能命令下发后，J6 应有反馈帧回到 `candump`；正 / 反向运动命令下发后，J6 应实际低速转动。
-
-**判断依据**：如果使能命令完全没有反馈，关闭机械臂电源后重新上电 —— 若上电瞬间可以看到大约 **2 帧 CAN 数据**返回（电机上电反馈），但之后发送使能命令仍无回帧，可进一步排查内核与 SocketCAN 兼容性，参考第 3 步的方案 A 或 B。
+1. 选择一个关节。J1–J3 需在启动命令后追加已核实的 `--motor-a legacy`（独立 ID 的 FC/FD）或 `--motor-a 7ff`（配置帧）。不要轮流猜测。J4 为 ±10 rad/s，J5–J6 为 ±30 rad/s。J3、J5 已按 SDK 反向。
+2. 先选 `d`，逐字确认后只发失能帧。**失能本身可能造成坠落。** MotorA 错误码 0 仅表示未报错。MotorB 0 表示失能，1 表示使能正常。无回复可能是固件不应答。异常时先处理原因。
+3. 确有必要再单独选 `+` 或 `-`。J1–J6 要求 MIT，Kp=0、Kd=0.5、目标速度幅值 0.1 rad/s。J7 要求已在模式 4、标定行程 ±2.87 rad，007 使能/失能，307 相对当前位置给出 ±0.01 rad 目标，速度上限 0.1 rad/s，电流比例 2%，正向闭合。脚本不切模式、不清错、不写零位。
+4. 确认后检查 300 ms 总线静默，自动执行一次。使能须立即返回有效位置。计划每 5 ms 发一帧，共 20 帧，逐帧等反馈，正常结束发零速或夹爪当前位置，再失能。超过 20 ms 未收到有效反馈、意外流量、故障、距边界不足 0.05 rad、速度超过 0.3 rad/s 或位移超过 0.02 rad 等会中止点动并尝试失能。仅适用于同 ID 逐帧应答的固件。阈值是软件中止条件，无法保证实际最大位移或力矩。
+5. 查看收发记录和 Δq，确认停稳及失能后再选下一关节，`q` 退出。小指令可能克服不了静摩擦。保留终端输出供排查。异常运动或失能不确定时立即执行现场急停流程。Ctrl+C 仅尽力失能，断线、进程被杀或调度延迟都可能导致指令持续。
 
 # CAN Communication Troubleshooting
 
@@ -136,34 +129,12 @@ uname -r
 - **Option A**: upgrade the Linux kernel to **6.8.0-124** or newer (if you have other work that depends on the current kernel, prefer Option B)
 - **Option B**: patch the kernel / driver as described in the [Galaxea kernel patch guide](https://galaxea-ai.feishu.cn/docx/XF2ed4pmhoervNxODlfc11Gvnbb?from=from_copylink)
 
-### 4. Linux: manually confirm the kernel compatibility issue (optional)
+### 4. Linux single-joint diagnostics
 
-If you are not sure the kernel is the culprit, or CAN still does not work after step 3, manually reproduce the issue by sending CAN commands to the J6 motor.
+The former J6 example encodes ±1.004 rad/s at the SDK's ±30 rad/s range. It provides no position hold or travel bound. Do not replay it or substitute other IDs.
 
-Open two terminals. **Terminal A** monitors bus traffic with `candump can0`; **Terminal B** sends the enable / motion / disable commands to J6 in sequence. Watch Terminal A for feedback frames and check whether J6 actually rotates.
+Run `python tools/joint_diag.py --motor-a legacy` for an offline preview or `python tools/joint_diag.py --listen --channel can0` for a two-second receive-only summary (python-can, numpy, 1 Mbps SocketCAN). Silence alone does not establish a fault. Commands can resemble replies. The interactive prompts are in Chinese.
 
-Terminal A:
+Only trained personnel with a supported, unloaded fixture, clear workspace, verified independent emergency stop and motor watchdog should use `--active`. Stop all other senders and verify IDs, calibration, clearance, disabled state and modes first. Disabling can drop the arm. Specify the confirmed J1–3 protocol with `--motor-a legacy` or `--motor-a 7ff`. Select J1–7 and confirm `d` for disable only. MotorA cannot confirm disabled state.
 
-```bash
-candump can0
-```
-
-Terminal B:
-
-```bash
-# 1. Enable J6
-cansend can0 006#FFFFFFFFFFFFFFFC
-
-# 2. Forward at 0.5 rad/s
-cansend can0 006#8000844000199800
-
-# 3. Reverse at -0.5 rad/s
-cansend can0 006#80007BB000199800
-
-# 4. Disable J6
-cansend can0 006#FFFFFFFFFFFFFFFD
-```
-
-Expected behavior: after the enable command, J6 should emit a feedback frame visible in `candump`; after forward / reverse, J6 should physically rotate at low speed.
-
-**Diagnosis**: if the enable command produces no feedback at all, power-cycle the arm — if you see roughly **2 CAN frames** returned during power-on (the motor's boot-up feedback) but the enable command still produces nothing, investigate kernel and SocketCAN compatibility. See Option A or B in step 3.
+Confirm each optional jog separately with `+` or `-`. J1–6 require MIT (0.1 rad/s magnitude, no gravity compensation). J7 requires calibrated mode 4 (±0.01 rad, 2% current fraction, positive closes). The tool expects immediate same-ID feedback, requests about 100 ms of motion and attempts disable on exit from each jog. Software checks cannot guarantee stopping on communication loss or process failure. Use the physical emergency stop if motion or shutdown is uncertain.
