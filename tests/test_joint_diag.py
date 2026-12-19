@@ -27,7 +27,10 @@ class Bus:
             return can.Message() if self.issue == "busy" else None
         j = self.enc.j
         off = tx is self.enc.off
+        on = tx is self.enc.on
         if self.issue == "off" and off:
+            return None
+        if self.issue == "silent_cfg" and (off or on):
             return None
         status = 0x20 if j <= 3 else j | (0 if off else 16)
         pos = 0x8800 if j in (2, 3) else 0x8000
@@ -59,10 +62,17 @@ class TestJointDiag(unittest.TestCase):
                 enc = diag.Encoder(j, "legacy")
                 bus = Bus(enc)
                 diag.operate(bus, enc, d, [])
-                self.assertEqual(len(bus.sent), 23)
-                self.assertIs(bus.sent[0], enc.on)
-                self.assertIs(bus.sent[-1], enc.off)
-                cmd = bus.sent[1]
+                if j <= 3:
+                    # on + zero probe + 20 move + stop + 2*off
+                    self.assertEqual(len(bus.sent), 25)
+                    self.assertIs(bus.sent[0], enc.on)
+                    self.assertIs(bus.sent[-1], enc.off)
+                    cmd = bus.sent[2]
+                else:
+                    self.assertEqual(len(bus.sent), 23)
+                    self.assertIs(bus.sent[0], enc.on)
+                    self.assertIs(bus.sent[-1], enc.off)
+                    cmd = bus.sent[1]
                 if j == 7:
                     self.assertEqual(cmd.arbitration_id, 0x307)
                     p, v, i = struct.unpack("<fHH", cmd.data)
@@ -80,9 +90,16 @@ class TestJointDiag(unittest.TestCase):
     def test_protocol(self):
         enc = diag.Encoder(2, "7ff")
         self.assertEqual(diag.raw(enc.on), "7FF#00020001")
-        bus = Bus(enc)
-        diag.operate(bus, enc, 0, [])
-        self.assertEqual([diag.raw(m) for m in bus.sent], ["7FF#00020002"])
+        bus = Bus(enc, issue="silent_cfg")
+        res = diag.operate(bus, enc, 0, [])
+        self.assertEqual(diag.raw(bus.sent[0]), "7FF#00020002")
+        self.assertEqual(len(bus.sent), 2)
+        self.assertIn("通信正常", res)
+        bus2 = Bus(enc, issue="silent_cfg")
+        diag.operate(bus2, enc, 1, [])
+        self.assertEqual(len(bus2.sent), 25)
+        self.assertEqual(diag.raw(bus2.sent[0]), "7FF#00020001")
+        self.assertEqual(diag.raw(bus2.sent[-1]), "7FF#00020002")
 
     def test_abort(self):
         enc = diag.Encoder(6, None)
